@@ -4,6 +4,7 @@ import { encode as encodeBase64 } from 'https://deno.land/std@0.168.0/encoding/b
 import { verifyA2UIToken } from '../_shared/a2ui-token.ts';
 import { sendMarketerWhatsApp } from '../_shared/marketer-twilio.ts';
 import { resolveEffectiveUserId } from '../_shared/marketer-billing.ts';
+import { markVaultAssetsScheduled } from '../_shared/vault-sync.ts';
 import {
   buildLinkedInAuthorizeUrl,
   buildTikTokAuthorizeUrl,
@@ -108,6 +109,7 @@ serve(async (req) => {
           .from('scheduled_posts')
           .select('id, content, target_platform, scheduled_time, status, image_url, image_urls, video_url, page_id, error_message, metadata, created_at')
           .eq('company_id', companyId)
+          .gte('scheduled_time', new Date(Date.now() - 7 * 86_400_000).toISOString())
           .order('scheduled_time', { ascending: true })
           .limit(40),
         supabase
@@ -389,27 +391,66 @@ serve(async (req) => {
         patch.image_urls = [body.image_url];
       }
 
+      let existingRow: { scheduled_time: string; metadata?: unknown } | null = null;
+      if (patch.status === 'approved') {
+        const { data: existing } = await supabase
+          .from('scheduled_posts')
+          .select('scheduled_time, metadata')
+          .eq('id', postId)
+          .eq('company_id', companyId)
+          .maybeSingle();
+        if (!existing) return jsonRes({ error: 'Post not found' }, 404);
+        existingRow = existing;
+        const effectiveTime = typeof patch.scheduled_time === 'string' ? patch.scheduled_time : existing.scheduled_time;
+        if (Number.isNaN(Date.parse(effectiveTime)) || Date.parse(effectiveTime) <= Date.now()) {
+          return jsonRes({ error: 'Scheduled time is in the past. Pick a future date and time before approving.' }, 400);
+        }
+      }
+
       const { error } = await supabase.from('scheduled_posts').update(patch).eq('id', postId).eq('company_id', companyId);
       if (error) return jsonRes({ error: error.message }, 500);
+      if (patch.status === 'approved' && existingRow) {
+        await markVaultAssetsScheduled(supabase, companyId, [existingRow]);
+      }
       return jsonRes({ ok: true });
     }
 
     if (action === 'approve_week') {
-      const { data: approved } = await supabase
+      const nowIso = new Date().toISOString();
+      const postIds = Array.isArray(body?.post_ids) ? body.post_ids.map(String).filter(Boolean) : [];
+
+      let approveQuery = supabase
         .from('scheduled_posts')
-        .update({ status: 'approved', updated_at: new Date().toISOString() })
+        .update({ status: 'approved', updated_at: nowIso })
         .eq('company_id', companyId)
         .in('status', ['draft', 'pending_approval'])
-        .select('id');
+        .gt('scheduled_time', nowIso);
+
+      if (postIds.length > 0) {
+        approveQuery = approveQuery.in('id', postIds);
+      }
+
+      const [{ data: approved }, { count: pastCount }] = await Promise.all([
+        approveQuery.select('id, metadata'),
+        supabase
+          .from('scheduled_posts')
+          .select('id', { count: 'exact', head: true })
+          .eq('company_id', companyId)
+          .in('status', ['draft', 'pending_approval'])
+          .lte('scheduled_time', nowIso),
+      ]);
 
       const count = approved?.length || 0;
+      if (approved && approved.length > 0) {
+        await markVaultAssetsScheduled(supabase, companyId, approved);
+      }
       if (count > 0 && phone) {
         sendMarketerWhatsApp({
           to: phone,
-          body: `✅ Approved *${count}* scheduled post(s)! Your Omanut Marketer will publish each right on time.`,
+          body: `✅ Approved *${count}* upcoming scheduled post(s)! Your Omanut Marketer will publish each right on time.`,
         }).catch(() => {});
       }
-      return jsonRes({ ok: true, approved_count: count });
+      return jsonRes({ ok: true, approved_count: count, skipped_past_count: pastCount || 0 });
     }
 
     if (action === 'delete_scheduled_post') {

@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { publishScheduledSocialPost } from '../_shared/social-scheduled-publish.ts';
+import { markVaultAssetPublished } from '../_shared/vault-sync.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -409,6 +410,8 @@ serve(async (req) => {
       error_message: errors.length > 0 ? errors.join('; ') : null,
       updated_at: new Date().toISOString(),
     }).eq('id', post_id);
+
+    await markVaultAssetPublished(supabaseService, post);
 
     return new Response(JSON.stringify({
       success: true,

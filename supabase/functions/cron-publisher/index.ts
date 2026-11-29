@@ -16,12 +16,15 @@ serve(async (req) => {
     const SRK = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
     const supabase = createClient(SUPABASE_URL, SRK);
 
-    // Find all approved posts whose scheduled_time has passed
+    // Find approved posts due within the last 24h (lower bound blocks accidental ancient backlogs from blasting)
+    const nowIso = new Date().toISOString();
+    const cutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
     const { data: duePosts, error: queryError } = await supabase
       .from('scheduled_posts')
       .select('id, content, target_platform, scheduled_time')
       .eq('status', 'approved')
-      .lte('scheduled_time', new Date().toISOString());
+      .lte('scheduled_time', nowIso)
+      .gte('scheduled_time', cutoffIso);
 
     if (queryError) {
       console.error('[CRON-PUBLISHER] Query error:', queryError);

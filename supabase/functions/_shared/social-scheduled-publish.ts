@@ -5,6 +5,7 @@
 import { redactSecrets } from "./mcp-safety.ts";
 import { ensureFreshTikTokToken, tokenStatusFromExpiry } from "./social-oauth.ts";
 import { postToLinkedIn, postToTikTok, rowStatusForTikTok } from "./social-publish.ts";
+import { markVaultAssetPublished } from "./vault-sync.ts";
 
 type Result = { ok: boolean; status: string; meta_post_id?: string | null; post_url?: string | null; error?: string };
 
@@ -47,6 +48,7 @@ export async function publishScheduledSocialPost(supabase: any, post: any): Prom
         status: "published", meta_post_id: urn, error_message: null, updated_at: now(),
         metadata: { ...meta, post_url, published_via: "scheduler" },
       }).eq("id", post.id);
+      await markVaultAssetPublished(supabase, post);
       return { ok: true, status: "published", meta_post_id: urn, post_url };
     }
 
@@ -73,6 +75,9 @@ export async function publishScheduledSocialPost(supabase: any, post: any): Prom
       metadata: { ...meta, tiktok_publish_id: sent.publishId, tiktok_status: sent.tiktokStatus, published_via: "scheduler" },
       updated_at: now(),
     }).eq("id", post.id);
+    if (status === "published" || status === "sent_to_inbox") {
+      await markVaultAssetPublished(supabase, post);
+    }
     return { ok: sent.tiktokStatus !== "FAILED", status, meta_post_id: sent.publishId, ...(sent.failReason ? { error: sent.failReason } : {}) };
   } catch (e: any) {
     return fail(e?.message || String(e));

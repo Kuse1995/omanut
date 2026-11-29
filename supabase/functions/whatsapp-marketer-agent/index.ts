@@ -15,6 +15,7 @@ import {
   MarketerSubscriptionRow,
   resolveEffectiveUserId,
 } from '../_shared/marketer-billing.ts';
+import { markVaultAssetsScheduled } from '../_shared/vault-sync.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -1245,26 +1246,57 @@ CRITICAL BEHAVIOR & WHATSAPP UX RULES:
             }
           } else if (fnName === 'list_or_manage_schedule') {
             const act = String(args.action || 'list');
+            const nowIso = new Date().toISOString();
             if (act === 'list') {
               const { data: rows } = await supabase
                 .from('scheduled_posts')
                 .select('id, content, target_platform, scheduled_time, status, image_url, video_url')
                 .eq('company_id', company.id)
                 .in('status', ['draft', 'pending_approval', 'approved', 'scheduled'])
+                .gte('scheduled_time', nowIso)
                 .order('scheduled_time', { ascending: true })
                 .limit(10);
               toolOutput = { posts: rows || [] };
             } else if (act === 'approve_week') {
-              const { data: updatedRows } = await supabase
-                .from('scheduled_posts')
-                .update({ status: 'approved', updated_at: new Date().toISOString() })
-                .eq('company_id', company.id)
-                .in('status', ['draft', 'pending_approval'])
-                .select('id');
-              toolOutput = { ok: true, approved_count: updatedRows?.length || 0 };
+              const [{ data: updatedRows }, { count: pastCount }] = await Promise.all([
+                supabase
+                  .from('scheduled_posts')
+                  .update({ status: 'approved', updated_at: nowIso })
+                  .eq('company_id', company.id)
+                  .in('status', ['draft', 'pending_approval'])
+                  .gt('scheduled_time', nowIso)
+                  .select('id, metadata'),
+                supabase
+                  .from('scheduled_posts')
+                  .select('id', { count: 'exact', head: true })
+                  .eq('company_id', company.id)
+                  .in('status', ['draft', 'pending_approval'])
+                  .lte('scheduled_time', nowIso),
+              ]);
+              if (updatedRows && updatedRows.length > 0) {
+                await markVaultAssetsScheduled(supabase, company.id, updatedRows);
+              }
+              toolOutput = { ok: true, approved_count: updatedRows?.length || 0, skipped_past_count: pastCount || 0 };
             } else if (act === 'approve_one' && args.post_id) {
-              await supabase.from('scheduled_posts').update({ status: 'approved' }).eq('id', String(args.post_id)).eq('company_id', company.id);
-              toolOutput = { ok: true, post_id: args.post_id, status: 'approved' };
+              const { data: targetRow } = await supabase
+                .from('scheduled_posts')
+                .select('id, scheduled_time, metadata')
+                .eq('id', String(args.post_id))
+                .eq('company_id', company.id)
+                .maybeSingle();
+              if (!targetRow) {
+                toolOutput = { ok: false, error: 'Post not found.' };
+              } else if (Number.isNaN(Date.parse(targetRow.scheduled_time)) || Date.parse(targetRow.scheduled_time) <= Date.now()) {
+                toolOutput = { ok: false, error: 'That post has a past scheduled time. Reschedule it to a future time before approving.' };
+              } else {
+                await supabase
+                  .from('scheduled_posts')
+                  .update({ status: 'approved', updated_at: nowIso })
+                  .eq('id', targetRow.id)
+                  .eq('company_id', company.id);
+                await markVaultAssetsScheduled(supabase, company.id, [targetRow]);
+                toolOutput = { ok: true, post_id: targetRow.id, status: 'approved' };
+              }
             } else if (act === 'reschedule' && args.post_id && args.new_scheduled_time_lusaka) {
               const utc = parseLusakaTimeToUtcIso(String(args.new_scheduled_time_lusaka));
               await supabase.from('scheduled_posts').update({ scheduled_time: utc }).eq('id', String(args.post_id)).eq('company_id', company.id);

@@ -31,7 +31,9 @@ export function CalendarGridSurface({ posts, callA2UI, onRefresh }: CalendarGrid
   const [editTime, setEditTime] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const pendingApproval = posts.filter((p) => p.status === 'pending_approval' || p.status === 'draft');
+  const upcomingPending = posts.filter(
+    (p) => (p.status === 'pending_approval' || p.status === 'draft') && Date.parse(p.scheduled_time) > Date.now(),
+  );
   const gridItems = posts.filter((p) => p.image_url || (p.image_urls && p.image_urls.length > 0) || p.video_url);
 
   const startEdit = (post: StudioScheduledPost) => {
@@ -62,8 +64,10 @@ export function CalendarGridSurface({ posts, callA2UI, onRefresh }: CalendarGrid
   const approveAll = async () => {
     setBusy(true);
     try {
-      const res = await callA2UI<{ approved_count: number }>('approve_week');
-      toast.success(`Approved ${res.approved_count || pendingApproval.length} post(s) & notified WhatsApp!`);
+      const postIds = upcomingPending.map((p) => p.id);
+      const res = await callA2UI<{ approved_count: number; skipped_past_count?: number }>('approve_week', { post_ids: postIds });
+      const skippedMsg = res.skipped_past_count ? ` (${res.skipped_past_count} past-due skipped — edit time to approve)` : '';
+      toast.success(`Approved ${res.approved_count ?? postIds.length} upcoming post(s) & notified WhatsApp!${skippedMsg}`);
       await onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Approve failed');
@@ -111,10 +115,10 @@ export function CalendarGridSurface({ posts, callA2UI, onRefresh }: CalendarGrid
           </button>
         </div>
 
-        {pendingApproval.length > 0 && (
+        {upcomingPending.length > 0 && (
           <Button size="sm" onClick={approveAll} disabled={busy} className="gap-1.5">
             {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
-            Approve All ({pendingApproval.length})
+            Approve All ({upcomingPending.length})
           </Button>
         )}
       </div>
@@ -164,6 +168,7 @@ export function CalendarGridSurface({ posts, callA2UI, onRefresh }: CalendarGrid
           {posts.map((post) => {
             const media = post.image_url || post.image_urls?.[0];
             const isEditing = editingId === post.id;
+            const isPastDue = (post.status === 'pending_approval' || post.status === 'draft') && Date.parse(post.scheduled_time) <= Date.now();
             return (
               <Card key={post.id}>
                 <CardContent className="p-3.5 space-y-2.5">
@@ -172,6 +177,11 @@ export function CalendarGridSurface({ posts, callA2UI, onRefresh }: CalendarGrid
                       <Badge variant={post.status === 'approved' ? 'default' : post.status === 'published' ? 'secondary' : 'outline'} className="text-[11px] capitalize">
                         {post.status.replace(/_/g, ' ')}
                       </Badge>
+                      {isPastDue && (
+                        <Badge variant="outline" className="text-[11px] border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-400">
+                          Past due — edit time
+                        </Badge>
+                      )}
                       <Badge variant="outline" className="text-[11px] capitalize">
                         {post.target_platform}
                       </Badge>

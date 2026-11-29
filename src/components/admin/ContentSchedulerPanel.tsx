@@ -243,11 +243,21 @@ export const ContentSchedulerPanel = () => {
   // Approve post
   const approveMutation = useMutation({
     mutationFn: async (postId: string) => {
+      const existingPost = posts?.find((p: any) => p.id === postId);
+      const effectiveTimeIso =
+        editingPostId === postId && editDate && editTime
+          ? new Date(`${editDate}T${editTime}`).toISOString()
+          : existingPost?.scheduled_time;
+
+      if (!effectiveTimeIso || Number.isNaN(Date.parse(effectiveTimeIso)) || Date.parse(effectiveTimeIso) <= Date.now()) {
+        throw new Error('Scheduled time is in the past — edit the date/time to a future slot before approving.');
+      }
+
       // If editing, save edits first
       if (editingPostId === postId) {
         const updates: any = { content: editCaption };
         if (editDate && editTime) {
-          updates.scheduled_time = new Date(`${editDate}T${editTime}`).toISOString();
+          updates.scheduled_time = effectiveTimeIso;
         }
         const { error: updateError } = await supabase.from('scheduled_posts').update(updates).eq('id', postId);
         if (updateError) throw updateError;
