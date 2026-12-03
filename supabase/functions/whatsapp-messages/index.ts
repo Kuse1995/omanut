@@ -3879,9 +3879,9 @@ Trust ONLY the information provided in this system prompt.
             // BREVITY BACKSTOP: tradesmen don't read essays - cap the reply.
             const wc = harnessContent.split(/\s+/).filter(Boolean).length;
             if (wc > 40) {
-              const sentences = harnessContent.match(/[^.!?\n]+[.!?]*/g) || [harnessContent];
+              const sentences = harnessContent.match(/(?:[^.!?\n]|\d\.\d)+[.!?]*/g) || [harnessContent];
               let kept = sentences.slice(0, 2).join(" ").trim();
-              const q = sentences.reverse().find((s: string) => s.includes("?"));
+              const q = [...sentences].reverse().find((s: string) => s.includes("?"));
               if (q && !kept.includes(q.trim())) kept += " " + q.trim();
               harnessContent = kept;
               console.log("[BREVITY] trimmed reply to", harnessContent.split(/\s+/).length, "words");
@@ -5792,22 +5792,24 @@ Trust ONLY the information provided in this system prompt.
         
         const roundData = await roundResponse.json();
         assistantReply = roundData.choices[0].message.content || assistantReply || '';
-        // SITE-LINK ENFORCEMENT (tool-loop path): same rule as the main flow.
-        try {
-          const wc2 = assistantReply.split(/\s+/).filter(Boolean).length;
-          if (wc2 > 40) {
-            const sentences2 = assistantReply.match(/[^.!?\n]+[.!?]*/g) || [assistantReply];
-            let kept2 = sentences2.slice(0, 2).join(" ").trim();
-            const q2 = sentences2.reverse().find((s: string) => s.includes("?"));
-            if (q2 && !kept2.includes(q2.trim())) kept2 += " " + q2.trim();
-            assistantReply = kept2;
-          }
-          const siteUrl2 = String(company?.quick_reference_info || "").match(/https?:\/\/[^\s]+/)?.[0];
-          if (siteUrl2 && !assistantReply.includes(siteUrl2)) {
-            const siteLink2 = siteUrl2.includes("onthebuildzambia") ? siteUrl2.replace(/\/$/, "") + "/trades" : siteUrl2;
-            assistantReply += "\n\n👉 " + siteLink2 + (siteLink2.includes("onthebuildzambia") ? " — Get listed free, takes 2 minutes." : "");
-          }
-        } catch (_) { /* best-effort */ }
+        // SITE-LINK ENFORCEMENT (tool-loop path): harness-on companies only.
+        if (harnessEnabled && assistantReply) {
+          try {
+            const wc2 = assistantReply.split(/\s+/).filter(Boolean).length;
+            if (wc2 > 40) {
+              const sentences2 = assistantReply.match(/(?:[^.!?\n]|\d\.\d)+[.!?]*/g) || [assistantReply];
+              let kept2 = sentences2.slice(0, 2).join(" ").trim();
+              const q2 = [...sentences2].reverse().find((s: string) => s.includes("?"));
+              if (q2 && !kept2.includes(q2.trim())) kept2 += " " + q2.trim();
+              assistantReply = kept2;
+            }
+            const siteUrl2 = String(company?.quick_reference_info || "").match(/https?:\/\/[^\s]+/)?.[0];
+            if (siteUrl2 && !assistantReply.includes(siteUrl2)) {
+              const siteLink2 = siteUrl2.includes("onthebuildzambia") ? siteUrl2.replace(/\/$/, "") + "/trades" : siteUrl2;
+              assistantReply += "\n\n👉 " + siteLink2 + (siteLink2.includes("onthebuildzambia") ? " — Get listed free, takes 2 minutes." : "");
+            }
+          } catch (_) { /* best-effort */ }
+        }
         const newToolCalls = roundData.choices[0].message.tool_calls;
         
         console.log(`[TOOL-LOOP] Round ${currentRound} result:`, {
@@ -5914,7 +5916,7 @@ Trust ONLY the information provided in this system prompt.
             }
           } else if (fnName === 'send_media') {
             // ===== ACTUAL MEDIA DISPATCH IN MULTI-ROUND LOOP (unified) =====
-            console.log(`[TOOL-LOOP-MEDIA] Round ${currentRound}: Executing send_media with ${args.media_urls?.length || 0} URLs`);
+            console.log(`[TOOL-LOOP-MEDIA] Round ${currentRound}: Executing send_media with ${args.media_ids?.length || args.media_urls?.length || 0} item(s)`);
             const { result: mediaResult, textReply: mediaTextReply } = await handleSendMedia(args, company, customerPhone, conversationId, supabase);
             toolResults.push({ tool_call_id: toolCall.id, role: "tool", content: JSON.stringify(mediaResult) });
             toolExecutionContext.push(`[R${currentRound}] send_media: ${mediaResult.sent}/${mediaResult.total} sent`);
@@ -5952,22 +5954,24 @@ Trust ONLY the information provided in this system prompt.
                 console.error('[TOOL-LOOP-SEARCH] Vector search failed:', vecErr);
               }
               if (results.length === 0) {
-                const searchTerms = args.query.toLowerCase().split(/\s+/).filter((w: string) => w.length > 2);
-                const ilikeClauses = searchTerms.map((t: string) => `file_name.ilike.%${t}%,description.ilike.%${t}%`).join(',');
-                let textQuery = supabase
-                  .from('company_media')
-                  .select('id, description, category, file_path, media_type, tags, file_name')
-                  .eq('company_id', company.id);
-                if (requestedMediaType) textQuery = textQuery.eq('media_type', requestedMediaType);
-                const { data: textResults } = await textQuery
-                  .or(ilikeClauses)
-                  .limit(args.count || 5);
-                if (textResults && textResults.length > 0) {
-                  results = textResults.map((m: any) => ({
-                    media_id: m.id,
-                    description: m.description, category: m.category, media_type: m.media_type, tags: m.tags,
-                    similarity: 0.5,
-                  }));
+                const searchTerms = (args.query || '').toLowerCase().split(/\s+/).filter((w: string) => w.length > 2);
+                if (searchTerms.length > 0) {
+                  const ilikeClauses = searchTerms.map((t: string) => `file_name.ilike.%${t}%,description.ilike.%${t}%`).join(',');
+                  let textQuery = supabase
+                    .from('company_media')
+                    .select('id, description, category, file_path, media_type, tags, file_name')
+                    .eq('company_id', company.id);
+                  if (requestedMediaType) textQuery = textQuery.eq('media_type', requestedMediaType);
+                  const { data: textResults } = await textQuery
+                    .or(ilikeClauses)
+                    .limit(args.count || 5);
+                  if (textResults && textResults.length > 0) {
+                    results = textResults.map((m: any) => ({
+                      media_id: m.id,
+                      description: m.description, category: m.category, media_type: m.media_type, tags: m.tags,
+                      similarity: 0.5,
+                    }));
+                  }
                 }
               }
               if (results.length === 0) {
@@ -5989,7 +5993,7 @@ Trust ONLY the information provided in this system prompt.
               }
               toolResults.push({
                 tool_call_id: toolCall.id, role: "tool",
-                content: JSON.stringify({ success: true, media: results, total: results.length, message: results.length > 0 ? 'Found matching media. Use send_media with the URLs above.' : 'No matching media found.' })
+                content: JSON.stringify({ success: true, media: results, total: results.length, message: results.length > 0 ? 'Found matching media. Pass these media_id values to send_media. Do NOT mention URLs in your reply text.' : 'No matching media found.' })
               });
               toolExecutionContext.push(`[R${currentRound}] search_media found ${results.length} results`);
             } catch (searchErr) {
@@ -6173,12 +6177,13 @@ Trust ONLY the information provided in this system prompt.
     }
 
     // ========== AUTO-SEND MEDIA FOR EXPLICIT MEDIA REQUESTS ==========
-    // If the customer explicitly asked for pics/videos and search_media succeeded but the model
-    // never called send_media, dispatch the top results deterministically. Caps at 3 to avoid spam.
+    // If the customer explicitly asked for pics/videos (or the assistant claimed it sent them)
+    // and send_media was never called, dispatch deterministically from search_media media_ids,
+    // BMS product image_urls, or library recovery. Caps at 3 to avoid spam.
     try {
       const lowerUserMsgForMedia = (userMessage || '').toLowerCase();
       const IMG_WORDS = /\b(pic|pics|pix|pik|piks|poc|pocs|picha|picture|pictures|photo|photos|foto|fotos|image|images|imgs?)\b/;
-      const assistantClaimedSend = /\b(sent|sending|here (are|is)) (you )?(the )?(pics?|photos?|images?|pictures?)\b|sent the pics/i.test(String(assistantReply || ''));
+      const assistantClaimedSend = /\b(sent|sending|here (?:are|is|'s))\b.{0,40}\b(pics?|photos?|images?|pictures?)\b|sent the pics/i.test(String(assistantReply || ''));
       const askedForMedia = IMG_WORDS.test(lowerUserMsgForMedia)
         || /\b(video|videos|clip|clips|reel|reels|footage)\b/.test(lowerUserMsgForMedia)
         || assistantClaimedSend;
@@ -6190,39 +6195,97 @@ Trust ONLY the information provided in this system prompt.
         || toolExecutionContext.some(c => /send_media/i.test(c));
 
       if (askedForMedia && !sendMediaWasCalled) {
-        // Collect all media URLs returned by any search_media call across all rounds
-        const candidates: Array<{ url: string; media_type: string }> = [];
+        // 1. Collect media_ids and legacy urls returned by search_media across all rounds
+        const mediaIds: Array<{ id: string; media_type: string }> = [];
+        const fallbackUrls: Array<{ url: string; media_type: string }> = [];
+        const PRODUCT_TOOLS = new Set(['check_stock', 'list_products', 'lookup_product', 'bms_check_stock', 'bms_list_products']);
+
         for (const tr of allToolResults) {
-          if (tr.fn !== 'search_media') continue;
           try {
             const payload = typeof tr.content === 'string' ? JSON.parse(tr.content) : tr.content;
-            const mediaArr = payload?.media || payload?.results || [];
-            if (Array.isArray(mediaArr)) {
-              for (const m of mediaArr) {
-                if (m?.url) candidates.push({ url: m.url, media_type: m.media_type || 'image' });
+            if (tr.fn === 'search_media') {
+              const mediaArr = payload?.media || payload?.results || [];
+              if (Array.isArray(mediaArr)) {
+                for (const m of mediaArr) {
+                  if (m?.media_id) mediaIds.push({ id: String(m.media_id), media_type: m.media_type || 'image' });
+                  else if (m?.url && findInvalidUrls([String(m.url)]).length === 0) {
+                    fallbackUrls.push({ url: String(m.url), media_type: m.media_type || 'image' });
+                  }
+                }
+              }
+            } else if (!askedForVideoOnly && tr.fn && PRODUCT_TOOLS.has(tr.fn)) {
+              const items = Array.isArray(payload)
+                ? payload
+                : (payload?.data || payload?.products || payload?.items || payload?.results || (payload?.product ? [payload.product] : []));
+              if (Array.isArray(items)) {
+                for (const p of items) {
+                  const urlsForProduct: string[] = [];
+                  if (typeof p?.image_url === 'string') urlsForProduct.push(p.image_url);
+                  if (Array.isArray(p?.image_urls)) {
+                    for (const u of p.image_urls) if (typeof u === 'string') urlsForProduct.push(u);
+                  }
+                  for (const u of urlsForProduct) {
+                    if (findInvalidUrls([u]).length === 0) {
+                      fallbackUrls.push({ url: u, media_type: 'image' });
+                    }
+                  }
+                }
               }
             }
           } catch { /* skip */ }
         }
-        // Filter by requested type
-        let filtered = candidates;
-        if (askedForVideoOnly) filtered = candidates.filter(c => c.media_type === 'video');
-        else if (askedForImageOnly) filtered = candidates.filter(c => c.media_type === 'image');
+
+        const filterByType = <T extends { media_type: string }>(arr: T[]): T[] => {
+          if (askedForVideoOnly) return arr.filter(c => c.media_type === 'video');
+          if (askedForImageOnly) return arr.filter(c => c.media_type === 'image');
+          return arr;
+        };
+
         // Dedupe + cap at 3
-        const seen = new Set<string>();
-        const toSend = [] as Array<{ url: string; media_type: string }>;
-        for (const c of filtered) {
-          if (seen.has(c.url)) continue;
-          seen.add(c.url);
-          toSend.push(c);
-          if (toSend.length >= 3) break;
+        const toSendIds: string[] = [];
+        const seenIds = new Set<string>();
+        for (const c of filterByType(mediaIds)) {
+          if (seenIds.has(c.id)) continue;
+          seenIds.add(c.id);
+          toSendIds.push(c.id);
+          if (toSendIds.length >= 3) break;
         }
-        if (toSend.length > 0) {
-          console.log(`[AUTO-SEND-MEDIA] Customer asked for media; model didn't call send_media. Auto-sending ${toSend.length} file(s).`);
-          const autoResult = await handleSendMedia(
-            { media_urls: toSend.map(t => t.url), category: 'auto', caption: '' },
+
+        const toSendUrls: string[] = [];
+        const seenUrls = new Set<string>();
+        for (const c of filterByType(fallbackUrls)) {
+          if (seenUrls.has(c.url)) continue;
+          seenUrls.add(c.url);
+          toSendUrls.push(c.url);
+          if (toSendUrls.length >= 3) break;
+        }
+
+        let autoResult: { result: any; textReply?: string } | null = null;
+        if (toSendIds.length > 0) {
+          console.log(`[AUTO-SEND-MEDIA] Customer asked for media; model didn't call send_media. Auto-sending ${toSendIds.length} media_id(s).`);
+          autoResult = await handleSendMedia(
+            { media_ids: toSendIds, category: 'auto', caption: '' },
             company, customerPhone, conversationId, supabase
           );
+        } else if (toSendUrls.length > 0) {
+          console.log(`[AUTO-SEND-MEDIA] Customer asked for media; model didn't call send_media. Auto-sending ${toSendUrls.length} URL(s).`);
+          autoResult = await handleSendMedia(
+            { media_urls: toSendUrls, category: 'auto', caption: '' },
+            company, customerPhone, conversationId, supabase
+          );
+        } else if (!askedForVideoOnly) {
+          const recovered = await recoverMediaFromLibrary(userMessage || 'product', company.id, company, 3, supabase);
+          if (recovered.length > 0) {
+            const capped = recovered.slice(0, 3);
+            console.log(`[AUTO-SEND-MEDIA] Recovered ${capped.length} image(s) from media library.`);
+            autoResult = await handleSendMedia(
+              { media_urls: capped, category: 'auto', caption: '' },
+              company, customerPhone, conversationId, supabase
+            );
+          }
+        }
+
+        if (autoResult) {
           toolExecutionContext.push(`auto_send_media: ${autoResult.result?.sent ?? 0}/${autoResult.result?.total ?? 0} sent`);
           // Surface a marker so synthesis knows photos were sent
           allToolResults.push({
