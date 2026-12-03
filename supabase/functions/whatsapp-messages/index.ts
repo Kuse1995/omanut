@@ -5687,9 +5687,9 @@ Trust ONLY the information provided in this system prompt.
     const hasCheckoutTools = checkoutToolNames.includes('check_stock') && 
                              checkoutToolNames.includes('record_sale') && 
                              checkoutToolNames.includes('generate_payment_link');
-    if (hasCheckoutTools && maxToolRounds < 4) {
-      console.log(`[TOOL-LOOP] Bumping max_tool_rounds from ${maxToolRounds} to 4 for full checkout flow`);
-      maxToolRounds = 4;
+    if (hasCheckoutTools && maxToolRounds < 5) {
+      console.log(`[TOOL-LOOP] Bumping max_tool_rounds from ${maxToolRounds} to 5 for full checkout flow`);
+      maxToolRounds = 5;
     }
     // Floor of 3 for any BMS-enabled company so list/check chains don't silently truncate
     const hasBmsReadTools = checkoutToolNames.some((n: string) =>
@@ -6439,11 +6439,35 @@ Trust ONLY the information provided in this system prompt.
             ? parseInt(sentMediaMatch[1] || sentMediaMatch[2] || '0', 10)
             : 0;
 
-          // Pull product/stock data out of EVERY round's tool payloads, including BMS .data
+          // Pull checkout/payment-link outcomes AND product/stock data out of EVERY round's tool payloads
+          let recordedSale: { receipt: string | null; amount: string | number | null } | null = null;
+          let paymentLinkUrl: string | null = null;
+          let paymentLinkFailed = false;
           const products: Array<{ name: string; price?: string | number; stock?: any }> = [];
+
           for (const tr of allToolResults) {
             try {
               const payload = typeof tr.content === 'string' ? JSON.parse(tr.content) : tr.content;
+
+              if (tr.fn === 'record_sale' || tr.fn === 'create_order') {
+                if (payload?.success !== false && !payload?.error) {
+                  const data = payload?.data ?? payload;
+                  const receipt = data?.receipt_number || data?.order_number || data?.reference || data?.sale_id || null;
+                  const amount = data?.total_amount_zmw ?? data?.total_amount ?? data?.total ?? data?.amount ?? null;
+                  if (receipt || data?.sale_id || data?.order_id) {
+                    recordedSale = { receipt: receipt ? String(receipt) : null, amount };
+                  }
+                }
+              } else if (tr.fn === 'generate_payment_link') {
+                const data = payload?.data ?? payload;
+                const url = data?.payment_link || data?.checkout_url || data?.redirect_url || data?.url || null;
+                if (payload?.success !== false && typeof url === 'string' && /^https?:\/\//i.test(url)) {
+                  paymentLinkUrl = url;
+                } else if (payload?.success === false || Boolean(payload?.error) || (payload?.code && payload.code !== 'OK')) {
+                  paymentLinkFailed = true;
+                }
+              }
+
               const candidates = payload?.products
                 || payload?.items
                 || payload?.results
@@ -6458,10 +6482,37 @@ Trust ONLY the information provided in this system prompt.
               }
             } catch { /* skip non-JSON */ }
           }
+          if (paymentLinkUrl) paymentLinkFailed = false;
+
           const currency = company.currency_prefix || 'K';
           const dedupeProducts = Array.from(new Map(products.map(p => [p.name.toLowerCase(), p])).values()).slice(0, 5);
+          const momoLines = [
+            company.payment_number_mtn ? `• MTN: ${company.payment_number_mtn}` : null,
+            company.payment_number_airtel ? `• Airtel: ${company.payment_number_airtel}` : null,
+            company.payment_number_zamtel ? `• Zamtel: ${company.payment_number_zamtel}` : null,
+          ].filter(Boolean) as string[];
 
-          if (mediaSentCount > 0 && dedupeProducts.length > 0) {
+          if (paymentLinkUrl) {
+            const refPart = recordedSale?.receipt ? ` (${recordedSale.receipt})` : '';
+            const amtPart = recordedSale?.amount != null ? ` for ${currency}${recordedSale.amount}` : '';
+            synthesized = `Your order${refPart}${amtPart} is ready! Pay securely here:\n${paymentLinkUrl}`;
+          } else if (recordedSale && paymentLinkFailed) {
+            const refPart = recordedSale.receipt ? ` (Ref: *${recordedSale.receipt}*)` : '';
+            const amtPart = recordedSale.amount != null ? ` — *${currency}${recordedSale.amount}*` : '';
+            synthesized = `Your order has been recorded${refPart}${amtPart}. Our automatic payment link is temporarily unavailable right now.` +
+              (momoLines.length > 0
+                ? `\n\nYou can pay via Mobile Money:\n${momoLines.join('\n')}\n\nPlease send your proof of payment here once done.`
+                : ` Our team has been flagged and will send you payment details shortly. 🙏`);
+          } else if (paymentLinkFailed) {
+            synthesized = `I couldn't generate the automatic payment link right now.` +
+              (momoLines.length > 0
+                ? ` You can pay via Mobile Money:\n${momoLines.join('\n')}\n\nPlease send your proof of payment here once done.`
+                : ` I've flagged this for our team and they'll send you payment details shortly. 🙏`);
+          } else if (recordedSale) {
+            const refPart = recordedSale.receipt ? ` (Ref: *${recordedSale.receipt}*)` : '';
+            const amtPart = recordedSale.amount != null ? ` — *${currency}${recordedSale.amount}*` : '';
+            synthesized = `Your order has been recorded${refPart}${amtPart}. Let me know if you need anything else!`;
+          } else if (mediaSentCount > 0 && dedupeProducts.length > 0) {
             const lines = dedupeProducts.map(p => p.price != null ? `• *${p.name}* — ${currency}${p.price}` : `• *${p.name}*`).join('\n');
             synthesized = `Here's what I found:\n${lines}\n\nPhotos sent above 👆 — which one catches your eye?`;
           } else if (mediaSentCount > 0) {
